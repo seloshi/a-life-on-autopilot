@@ -1,0 +1,892 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>A Life on Autopilot</title>
+<meta name="claude:search" content="A calm pixel-art walking game: the visitor walks through a dusk forest whose six zones are the parts of their week, picks one fruit per zone for I choose, I must or I'm used to, and ends with a basket still life and a seed for a shared garden. No score, no timer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+<style>
+:root{--bg:#0b1a1d;--panel:rgba(14,34,38,.93);--line:#b9a3e3;--text:#f3e9f5;--soft:#c9b8e8;--pink:#ffb3c7}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);overflow:hidden;color:var(--text);
+  font-family:"Nunito",ui-rounded,system-ui,sans-serif;-webkit-user-select:none;user-select:none;touch-action:none}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+canvas{display:block}
+.panel{position:fixed;left:50%;top:7vh;transform:translateX(-50%);width:min(560px,92vw);
+  background:var(--panel);border:2px solid var(--line);border-radius:4px;padding:18px 22px;text-align:center;
+  box-shadow:0 0 0 4px rgba(0,0,0,.35),0 0 40px rgba(185,163,227,.25);display:none}
+.panel.show{display:block;animation:rise .5s ease-out}
+@keyframes rise{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translate(-50%,0)}}
+.panel h2{margin:0 0 6px;font-size:15px;font-weight:400;color:var(--soft);letter-spacing:.08em;text-transform:uppercase}
+.panel p{margin:6px 0;font-size:20px;line-height:1.35}
+.panel .note{font-size:16px;color:var(--pink)}
+.panel .small{font-size:14px;color:var(--soft);opacity:.85}
+.picker{display:flex;align-items:center;justify-content:center;gap:18px;margin:12px 0}
+.picker .v{font-size:40px;min-width:110px}
+button{font:inherit;font-size:18px;color:var(--text);background:rgba(185,163,227,.15);border:2px solid var(--line);
+  padding:8px 18px;border-radius:3px;cursor:pointer}
+button:hover{background:rgba(185,163,227,.35)}
+button:disabled{opacity:.35;cursor:default}
+.picker button{font-size:26px;width:52px;height:52px;padding:0}
+#basketPanel,#donePanel{top:auto;bottom:5vh}
+textarea{width:100%;font:inherit;font-size:18px;background:rgba(0,0,0,.3);color:var(--text);border:2px solid var(--line);
+  border-radius:3px;padding:10px;resize:none;margin:8px 0 10px;user-select:text;-webkit-user-select:text}
+#camBox{position:fixed;right:16px;bottom:16px;width:150px;padding:6px 6px 8px;background:var(--panel);border:2px solid var(--line);
+  border-radius:4px;text-align:center;display:none;z-index:5}
+#camBox.show{display:block}
+#camBox canvas{display:block;width:136px;height:136px;border-radius:2px;image-rendering:auto}
+#camLabel{font-size:15px;margin-top:6px;color:var(--text)}
+#camNote{font-size:11px;color:var(--soft);opacity:.8;margin-top:2px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+
+<div class="panel" id="signPanel">
+  <h2 id="signZone"></h2>
+  <p>How many hours a day does this take?</p>
+  <p class="note" id="signNote"></p>
+  <div class="picker"><button id="minus" aria-label="less">−</button><span class="v" id="hoursVal"></span><button id="plus" aria-label="more">+</button></div>
+  <p class="small" id="dayLeft"></p>
+  <button id="signOk">Walk on</button>
+</div>
+
+<div class="panel" id="basketPanel">
+  <p id="basketLine"></p>
+  <p class="small">Each fruit is one hour of your week.</p>
+  <button id="basketOk">Continue</button>
+</div>
+
+<div class="panel" id="seedPanel">
+  <p>If you had more room in your life, what would you let grow?</p>
+  <textarea id="seedText" rows="2" maxlength="140" placeholder="a few words…"></textarea>
+  <button id="seedOk">Let it grow</button>
+</div>
+
+<div class="panel" id="donePanel">
+  <p>Your seed is now growing in your garden.</p>
+  <button id="nextBtn">Next visitor</button>
+</div>
+
+<div id="camBox"><div id="camLabel">camera…</div><div id="camNote">stays on this device · C to hide</div></div>
+
+<script>
+'use strict';
+/* =====================================================================
+   A Life on Autopilot — prototype
+   GAME   : index.html
+   GARDEN : index.html#garden  (second window on the big screen,
+            SAME computer + SAME browser → shares localStorage)
+   Garden keys: D = download all visits as JSON, F = fullscreen,
+                type "clear" = delete all saved visits (for testing)
+   Game keys  : ←/→ or A/D walk, Shift hurry (not on the commute),
+                E/Space pick, M mute
+   ===================================================================== */
+
+// ---------------- ASSET LIST — swap placeholders for PNG sprites ----------------
+// Put PNGs into an "assets" folder next to this file. A missing file simply keeps
+// the placeholder. Sprites are drawn bottom-centre, 1 sprite pixel = 1 game pixel
+// (game is 480x270, shown with nearest-neighbour scaling). Use `scale` to adjust.
+// Sprite sheets: all frames side by side in ONE row, equal widths → set `frames`.
+const ASSETS = {
+  // backgrounds: one per zone, 16:9 (the path sits at ~79% of the image height)
+  bg_sleep:   { src: 'assets/bg_sleep.jpg' },
+  bg_work:    { src: 'assets/bg_work.jpg' },
+  bg_commute: { src: 'assets/bg_commute.jpg' },
+  bg_resp:    { src: 'assets/bg_resp.jpg' },
+  bg_people:  { src: 'assets/bg_people.jpg' },
+  bg_own:     { src: 'assets/bg_own.jpg' },
+  bg_title:   { src: 'assets/bg_title.jpg' },
+  fg_plants:  { src: 'assets/fg_plants.png' },          // foreground strip, moves faster than the camera
+  // sprites: h = drawn height in game pixels (the game is 480 x 270)
+  player_walk:  { src: 'assets/player_walk.png', h: 66 },
+  player_idle:  { src: 'assets/player_idle.png', h: 66 },
+  tree_choose:  { src: 'assets/tree_choose.png', h: 92 },
+  tree_must:    { src: 'assets/tree_must.png',   h: 96 },
+  tree_used:    { src: 'assets/tree_used.png',   h: 84 },
+  fruit_choose: { src: 'assets/fruit_choose.png' },
+  fruit_must:   { src: 'assets/fruit_must.png' },
+  fruit_used:   { src: 'assets/fruit_used.png' },
+  sign:         { src: 'assets/sign.png',   h: 40 },
+  basket:       { src: 'assets/basket.png', h: 34, rim: 0.44 },
+};
+for (const k in ASSETS) { const a = ASSETS[k]; a.ok = false; a.img = new Image();
+  a.img.onload = () => { a.ok = true; }; a.img.onerror = () => {}; a.img.src = a.src; }
+
+// ---------------- WORLD SETTINGS ----------------
+const W = 480, H = 270, SCALE = 4, GROUND = 214;
+const U = 2, UIK = SCALE / U;   // text and HUD are laid out on a 960 x 540 grid
+const START_PAD = 150, SIGN_OFF = 50, BASE_LEN = 340, PX_PER_HOUR = 80, TREE_GAP = 92;
+const SPEED = 70, RUN = 120, COMMUTE_SPEED = 52;   // commute: fixed pace, Shift does nothing
+const IDLE_MS = 120000;                            // 2 min without input → back to title
+const KEY = 'autopilot_visits';
+const GARDEN = location.hash === '#garden';
+
+const ZONE_DEFS = [
+  { key: 'sleep',   name: 'Sleep grove',             def: 7, tint: 'rgba(90,80,170,0.16)' },
+  { key: 'work',    name: 'Work field',              def: 8, tint: 'rgba(60,110,90,0.10)' },
+  { key: 'commute', name: 'Commute path',            def: 2, tint: 'rgba(40,50,75,0.26)', fixed: true, min: 0.5 },
+  { key: 'resp',    name: 'Responsibilities garden', def: 2, tint: 'rgba(130,120,70,0.10)' },
+  { key: 'people',  name: 'Socializing',         def: 1, tint: 'rgba(210,120,150,0.10)' },
+  { key: 'own',     name: 'Personal time',          def: 1, tint: 'rgba(245,160,205,0.17)' },
+];
+const FRUITS = {
+  choose: { label: 'I choose',     color: '#ff9f8f', note: 1174.66, note2: 1479.98 },
+  must:   { label: 'I must',       color: '#c08a4a', note: 587.33,  note2: 880.00 },
+  used:   { label: "I'm used to",  color: '#9a7bd1', note: 739.99,  note2: 987.77 },
+};
+
+// ---------------- HELPERS ----------------
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const fmt = n => { const r = Math.round(n * 10) / 10; return Number.isInteger(r) ? String(r) : r.toFixed(1); };
+const rnd1 = n => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+function hashStr(s) { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+const FONT = px => `600 ${px}px "Nunito", ui-rounded, system-ui, sans-serif`;
+function loadVisits() { try { return JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { return []; } }
+function show(id) { $(id).classList.add('show'); }
+function hide(id) { $(id).classList.remove('show'); }
+function hidePanels() { ['signPanel', 'basketPanel', 'seedPanel', 'donePanel'].forEach(hide); }
+
+// ---------------- CANVAS ----------------
+const canvas = $('c'), ctx = canvas.getContext('2d');
+canvas.width = W * SCALE; canvas.height = H * SCALE;
+function fit() { const s = Math.min(innerWidth / W, innerHeight / H); canvas.style.width = (W * s) + 'px'; canvas.style.height = (H * s) + 'px'; }
+addEventListener('resize', fit); fit();
+
+// ---------------- AUDIO (Web Audio only, no files) ----------------
+let AC = null, master = null, padLP = null, NB = null, muted = false, commuteMood = null;
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+  master = AC.createGain(); master.gain.value = 0.7; master.connect(AC.destination);
+  NB = AC.createBuffer(1, AC.sampleRate * 0.25, AC.sampleRate);
+  const d = NB.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  startPad();
+}
+function startPad() {   // quiet ambient forest pad (D major 9, slowly breathing)
+  padLP = AC.createBiquadFilter(); padLP.type = 'lowpass'; padLP.frequency.value = 900; padLP.Q.value = 0.7;
+  const g = AC.createGain(); g.gain.setValueAtTime(0, AC.currentTime); g.gain.linearRampToValueAtTime(0.05, AC.currentTime + 5);
+  [[146.83, -5], [220, 4], [277.18, -3], [329.63, 6], [440, -7]].forEach(([f, dt], i) => {
+    const o = AC.createOscillator(); o.type = i % 2 ? 'sine' : 'triangle'; o.frequency.value = f; o.detune.value = dt;
+    const og = AC.createGain(); og.gain.value = i === 4 ? 0.4 : 1;
+    const l = AC.createOscillator(); l.frequency.value = 0.05 + i * 0.023; const lg = AC.createGain(); lg.gain.value = 0.35;
+    l.connect(lg); lg.connect(og.gain); l.start(); o.connect(og); og.connect(padLP); o.start();
+  });
+  const lfo = AC.createOscillator(); lfo.frequency.value = 0.06; const lfg = AC.createGain(); lfg.gain.value = 250;
+  lfo.connect(lfg); lfg.connect(padLP.frequency); lfo.start();
+  padLP.connect(g); g.connect(master);
+}
+function setCommuteMood(on) {   // the pad gets muffled on the commute path
+  if (!padLP || commuteMood === on) return; commuteMood = on;
+  padLP.frequency.setTargetAtTime(on ? 420 : 900, AC.currentTime, 1.2);
+}
+function sfxStep(soft) {
+  if (!AC) return; const t = AC.currentTime;
+  const s = AC.createBufferSource(); s.buffer = NB;
+  const f = AC.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = (soft ? 260 : 360) + Math.random() * 220; f.Q.value = 1.3;
+  const g = AC.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.2, t + 0.012); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.13);
+  s.connect(f); f.connect(g); g.connect(master); s.start(t); s.stop(t + 0.16);
+}
+function sfxChime(type) {
+  if (!AC) return; const F = FRUITS[type];
+  [F.note, F.note2].forEach((fr, i) => {
+    const t = AC.currentTime + i * 0.09;
+    [[1, 0.16], [2.76, 0.03]].forEach(([m, a]) => {
+      const o = AC.createOscillator(); o.type = 'sine'; o.frequency.value = fr * m;
+      const g = AC.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(a, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + 1.8);
+      o.connect(g); g.connect(master); o.start(t); o.stop(t + 1.9);
+    });
+  });
+}
+function sfxTick() {
+  if (!AC) return; const t = AC.currentTime;
+  const o = AC.createOscillator(); o.type = 'triangle'; o.frequency.setValueAtTime(320, t); o.frequency.exponentialRampToValueAtTime(170, t + 0.09);
+  const g = AC.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.12, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.15);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t + 0.2);
+}
+function toggleMute() { if (!AC) return; muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.7, AC.currentTime, 0.1); }
+
+// ---------------- SEED (form only, never advice) ----------------
+// GEMINI HOOK: later, replace makeSeed() with a call to your own Netlify Function
+// that asks Gemini to return ONLY JSON like {shape, petals, hue, size, rings, rot}.
+// Keep the API key inside the function, never in this file.
+const SHAPES = ['bloom', 'star', 'spiral', 'fern'];
+function makeSeed(text) {
+  const h = hashStr((text || '').trim().toLowerCase() || 'quiet');
+  return {
+    shape: SHAPES[h % 4],
+    petals: 3 + ((h >>> 3) % 7),
+    hue: 250 + ((h >>> 7) % 110),           // lavender → pink → peach
+    size: +(0.7 + Math.min(1, (text || '').length / 80) * 0.6).toFixed(2),
+    rings: 1 + ((h >>> 11) % 3),
+    rot: (h >>> 13) % 360,
+  };
+}
+
+// ---------------- GESTURES (Teachable Machine) ----------------
+// Model trained in Teachable Machine (image project) with four classes:
+// neutral · choose (one hand up) · must (both hands up) · used (shrug).
+// Holding a gesture for HOLD_SEC above CONF, near a zone's trees, picks that fruit.
+// If the camera or model fails, keyboard and touch keep working.
+const TM_URL = 'https://teachablemachine.withgoogle.com/models/z59qqWZCE/';
+const HOLD_SEC = 1.0, CONF = 0.8, PREDICT_MS = 100;
+const tm = { model: null, cam: null, ready: false, loading: false, failed: false, top: 'neutral', p: 0,
+             hold: 0, holdType: null, busy: false, lastPredict: 0, cool: 0 };
+async function initGestures() {
+  if (tm.ready || tm.loading || tm.failed) return;
+  tm.loading = true;
+  try {
+    if (!window.tmImage) throw new Error('Teachable Machine library did not load');
+    tm.model = await tmImage.load(TM_URL + 'model.json', TM_URL + 'metadata.json');
+    tm.cam = new tmImage.Webcam(224, 224, true);      // true = mirrored, like a mirror
+    await tm.cam.setup();                              // asks for camera permission
+    await tm.cam.play();
+    $('camBox').insertBefore(tm.cam.canvas, $('camLabel'));
+    $('camBox').classList.add('show');
+    tm.ready = true;
+  } catch (e) {
+    tm.failed = true; console.warn('Gestures off:', e);
+    showHint('Camera is off: walk to a tree and press E or tap it to pick.', 6);
+  }
+  tm.loading = false;
+}
+async function predictGesture() {
+  if (!tm.ready || tm.busy) return;
+  tm.busy = true;
+  try {
+    const pr = await tm.model.predict(tm.cam.canvas);
+    let best = pr[0]; pr.forEach(x => { if (x.probability > best.probability) best = x; });
+    tm.top = String(best.className).trim().toLowerCase(); tm.p = best.probability;
+    const lab = FRUITS[tm.top] ? FRUITS[tm.top].label : '·';
+    $('camLabel').textContent = `${lab}  ${Math.round(tm.p * 100)}%`;
+  } catch (e) { /* skip this frame */ }
+  tm.busy = false;
+}
+function groveOf(z) {   // the stretch of path in front of a zone's three trees
+  const xs = treesOf(z).map(t => t.x);
+  return player.x > Math.min(...xs) - 60 && player.x < Math.max(...xs) + 60;
+}
+function updateGesture(dt, now) {
+  if (!tm.ready) return;
+  tm.cam.update();
+  if (now - tm.lastPredict > PREDICT_MS) { tm.lastPredict = now; predictGesture(); }
+  tm.cool = Math.max(0, tm.cool - dt);
+  const z = state === 'walk' ? zoneAt(player.x) : null;
+  const t = tm.top;
+  const ok = z && groveOf(z) && FRUITS[t] && tm.p >= CONF && tm.cool === 0 && z.fruit !== t;
+  if (ok) {
+    if (tm.holdType !== t) { tm.holdType = t; tm.hold = 0; }
+    tm.hold += dt; lastInput = now;
+    if (tm.hold >= HOLD_SEC) {
+      const tree = treesOf(z).find(x => x.type === t);
+      if (tree) pick(tree);
+      tm.hold = 0; tm.holdType = null; tm.cool = 1.2;
+    }
+  } else {
+    tm.hold = Math.max(0, tm.hold - dt * 2); if (tm.hold === 0) tm.holdType = null;
+  }
+}
+
+// ---------------- GAME STATE ----------------
+let state = 'title', zones = [], player = null, camX = 0, keys = {}, touchDir = 0, T = 0, titleT = 0;
+let hint = { text: '', until: 0 }, lastInput = performance.now(), particles = [];
+let signIdx = 0, signVal = 0, signMin = 0, signMax = 16;
+let still = null, stillT = 0, basketReady = false, doneSeed = null, doneT = 0;
+const fireflies = Array.from({ length: 36 }, () => ({ x: Math.random() * (W + 40), y: 70 + Math.random() * 140, p: Math.random() * 6.28, s: 0.5 + Math.random() }));
+
+function newVisit() {
+  zones = ZONE_DEFS.map(d => ({ def: d, hours: d.def, set: false, start: null, len: 0, fruit: null, order: shuffle(['choose', 'must', 'used']) }));
+  zones[0].start = START_PAD;
+  player = { x: 60, face: 1, moving: false, t: 0, stepAcc: 0 };
+  camX = 0; keys = {}; touchDir = 0; particles = []; still = null; basketReady = false; doneSeed = null;
+  $('seedText').value = '';
+  hidePanels(); state = 'title'; titleT = 0;
+}
+function startGame() {
+  initGestures();
+  state = 'walk'; camX = 0; lastInput = performance.now();
+  showHint('← → or A / D to walk  ·  on a touchscreen, hold the left or right side', 6);
+}
+const signX = z => z.start + SIGN_OFF;
+const zEnd = z => z.start + z.len;
+const basketX = () => zEnd(zones[5]) + 170;
+function zoneAt(x) { return zones.find(z => z.set && x >= z.start && x < zEnd(z)) || null; }
+function treesOf(z) { const c = z.start + SIGN_OFF + (z.len - SIGN_OFF) / 2; return z.order.map((type, j) => ({ zone: z, type, x: c + (j - 1) * TREE_GAP })); }
+function nearestTree(range) {
+  const z = zoneAt(player.x); if (!z) return null; let best = null, bd = range;
+  for (const t of treesOf(z)) { const d = Math.abs(t.x - player.x); if (d < bd) { bd = d; best = t; } }
+  return best;
+}
+function showHint(text, secs) { hint = { text, until: T + secs }; }
+function computeTotals() {
+  const t = { choose: 0, must: 0, used: 0 };
+  zones.forEach(z => { if (z.fruit) t[z.fruit] += z.hours * 7; }); return t;
+}
+const sumHours = except => zones.reduce((s, z, j) => s + (z.set && j !== except ? z.hours : 0), 0);
+
+// ---------------- SIGN ----------------
+function openSign(i) {
+  state = 'sign'; signIdx = i; keys = {}; touchDir = 0;
+  const z = zones[i];
+  signMin = z.def.min || 0;
+  signMax = Math.max(signMin, Math.min(16, 24 - sumHours(i)));
+  signVal = clamp(z.hours, signMin, signMax);
+  $('signZone').textContent = `${i + 1} / 6  ·  ${z.def.name}`;
+  $('signNote').textContent = z.def.fixed ? 'You can change how long it takes, not whether it is there.' : '';
+  updateSignUI(); show('signPanel'); sfxTick();
+}
+function updateSignUI() {
+  $('hoursVal').textContent = fmt(signVal) + ' h';
+  const left = Math.max(0, 24 - sumHours(signIdx) - signVal);
+  $('dayLeft').textContent = `${fmt(left)} h of your day still unnamed`;
+  $('minus').disabled = signVal <= signMin; $('plus').disabled = signVal >= signMax;
+}
+function stepSign(d) { const v = clamp(signVal + d * 0.5, signMin, signMax); if (v !== signVal) { signVal = v; sfxTick(); updateSignUI(); } }
+function confirmSign() {
+  const z = zones[signIdx];
+  z.hours = signVal; z.set = true; z.len = BASE_LEN + z.hours * PX_PER_HOUR;
+  if (signIdx + 1 < zones.length) zones[signIdx + 1].start = zEnd(z);
+  hide('signPanel'); state = 'walk'; sfxTick();
+  showHint('What best describes your relationship with this part of your week?', 6);
+}
+
+// ---------------- PICKING ----------------
+function pick(t) {
+  if (t.zone.fruit === t.type) return;
+  t.zone.fruit = t.type; sfxChime(t.type);
+  for (let i = 0; i < 14; i++) particles.push({ x: t.x + (Math.random() - .5) * 20, y: GROUND - 40 + (Math.random() - .5) * 16,
+    vx: (Math.random() - .5) * 20, vy: -10 - Math.random() * 20, life: 1, c: FRUITS[t.type].color });
+}
+function tryPick() { const t = nearestTree(28); if (t) pick(t); }
+
+// ---------------- BASKET / STILL LIFE ----------------
+function openBasket() {
+  state = 'basket'; keys = {}; touchDir = 0; stillT = 0; basketReady = false;
+  const t = computeTotals();
+  const counts = { choose: Math.round(t.choose), must: Math.round(t.must), used: Math.round(t.used) };
+  const N = counts.choose + counts.must + counts.used;
+  const d = N > 120 ? 7 : N > 70 ? 8 : N > 35 ? 10 : 12;
+  const cx = W / 2, rimY = 150;
+  let R = d * 2, pts = [];
+  for (;;) {
+    pts = [];
+    for (let r = 0; ; r++) {
+      const y = rimY - d * 0.5 - r * d * 0.866; if (rimY - y > R) break;
+      for (let x = cx - R + (r % 2) * d / 2; x <= cx + R; x += d)
+        if ((x - cx) ** 2 + (rimY - y) ** 2 <= R * R) pts.push({ x, y, r });
+    }
+    if (pts.length >= N || R > 220) break; R += d / 2;
+  }
+  pts.sort((a, b) => a.r - b.r || Math.abs(a.x - cx) - Math.abs(b.x - cx));
+  pts = pts.slice(0, N).map((p, i) => ({ ...p, appear: i }));
+  pts.sort((a, b) => Math.atan2(rimY - a.y + 0.01, cx - a.x) - Math.atan2(rimY - b.y + 0.01, cx - b.x));
+  let i = 0;
+  for (const type of ['choose', 'must', 'used']) for (let k = 0; k < counts[type]; k++) pts[i++].type = type;
+  pts.sort((a, b) => a.appear - b.appear);
+  const step = N ? Math.min(0.03, 2.4 / N) : 0;
+  still = { pts, d, R, cx, rimY, step, dur: N * step + 0.9, totals: t };
+  $('basketLine').textContent = `This week you chose ${fmt(t.choose)} h, you must ${fmt(t.must)} h, and you are used to ${fmt(t.used)} h.`;
+}
+function openSeed() { hide('basketPanel'); state = 'seed'; show('seedPanel'); setTimeout(() => $('seedText').focus(), 50); }
+function submitSeed() {
+  const answer = $('seedText').value.trim();
+  const seed = makeSeed(answer);
+  const t = computeTotals();
+  const visit = {
+    id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    timestamp: new Date().toISOString(),
+    zones: zones.map(z => ({ key: z.def.key, name: z.def.name, hours: z.hours, fruit: z.fruit })),
+    totals: { choose: t.choose, must: t.must, used: t.used },
+    answer, seed,
+  };
+  const all = loadVisits(); all.push(visit);
+  try { localStorage.setItem(KEY, JSON.stringify(all)); } catch (e) { console.warn('save failed', e); }
+  $('seedText').blur(); hide('seedPanel'); state = 'done'; doneSeed = seed; doneT = 0; show('donePanel');
+}
+
+// ---------------- UPDATE ----------------
+function updateWalk(dt) {
+  let dir = 0; if (keys.left) dir -= 1; if (keys.right) dir += 1; if (touchDir) dir = touchDir;
+  const z = zoneAt(player.x), inCommute = !!(z && z.def.fixed);
+  const sp = inCommute ? COMMUTE_SPEED : (keys.shift ? RUN : SPEED);
+  const oldX = player.x;
+  player.x = Math.max(30, player.x + dir * sp * dt);
+  for (let i = 0; i < zones.length; i++) {
+    const zz = zones[i];
+    if (!zz.set) { const sx = signX(zz) - 14; if (player.x >= sx) { player.x = sx; openSign(i); } break; }
+    if (!zz.fruit) { const lim = zEnd(zz) - 16; if (player.x > lim) { player.x = lim; if (hint.until < T + 0.5) showHint('Pick one fruit before you walk on.', 2.5); } break; }
+    if (i === zones.length - 1) { const bx = basketX() - 34; if (player.x >= bx) { player.x = bx; openBasket(); } }
+  }
+  const dx = player.x - oldX; player.moving = Math.abs(dx) > 0.01; if (dir) player.face = dir;
+  if (player.moving) { player.t += dt; player.stepAcc += Math.abs(dx); if (player.stepAcc > (inCommute ? 14 : 17)) { player.stepAcc = 0; sfxStep(inCommute); } }
+  setCommuteMood(inCommute);
+}
+function updateParticles(dt) {
+  particles.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 12 * dt; p.life -= dt * 0.8; });
+  particles = particles.filter(p => p.life > 0);
+}
+
+// ---------------- DRAW: WORLD ----------------
+function drawSprite(name, x, yb, opt = {}) {
+  const a = ASSETS[name]; if (!a || !a.ok) return false;
+  const frames = a.frames || 1, fw = a.img.width / frames, fh = a.img.height, s = a.h ? a.h / fh : (a.scale || 1);
+  const f = frames > 1 ? Math.floor((opt.t || 0) * (a.fps || 8)) % frames : 0;
+  ctx.save(); ctx.translate(Math.round(x), Math.round(yb)); if (opt.flip) ctx.scale(-1, 1);
+  ctx.drawImage(a.img, f * fw, 0, fw, fh, -fw * s / 2, -fh * s, fw * s, fh * s); ctx.restore(); return true;
+}
+function drawTiled(name) {
+  const a = ASSETS[name]; if (!a || !a.ok) return false;
+  const s = a.scale || (H / a.img.height), w = a.img.width * s, h = a.img.height * s;
+  let off = -((camX * a.factor) % w); if (off > 0) off -= w;
+  for (let x = off; x < W; x += w) ctx.drawImage(a.img, Math.round(x), H - h, w, h);
+  return true;
+}
+const FADE = 90;
+function bgSegments() {
+  const seg = [];
+  const z0 = zones[0];
+  seg.push({ key: 'bg_sleep', start: -1e6, end: z0.start + (z0.set ? z0.len : 1e6) });
+  zones.forEach((z, i) => { if (i > 0 && z.start != null) seg.push({ key: 'bg_' + z.def.key, start: z.start, end: z.set ? zEnd(z) : 1e6 }); });
+  if (zones[5].set) seg.push({ key: 'bg_title', start: zEnd(zones[5]), end: 1e6 });
+  seg[0].start = 0;
+  return seg;
+}
+function drawBgImage(key, f, alpha) {
+  const a = ASSETS[key]; if (!a || !a.ok) return false;
+  const h = H * 1.08, w = h * a.img.width / a.img.height;
+  const x = -(w - W) * clamp(f, 0, 1), y = GROUND - h * 0.79;
+  ctx.globalAlpha = alpha; ctx.drawImage(a.img, x, y, w, h); ctx.globalAlpha = 1; return true;
+}
+function drawBackgrounds() {
+  if (state === 'title') return drawBgImage('bg_title', (Math.sin(titleT * 0.08) + 1) / 2, 1);
+  const cx = camX + W / 2, seg = bgSegments();
+  const i = Math.max(0, seg.findIndex(s => cx < s.end));
+  const cur = seg[i], frac = s => (cx - s.start) / Math.max(1, Math.min(s.end, s.start + 2000) - s.start);
+  if (!drawBgImage(cur.key, frac(cur), 1)) return false;
+  const nxt = seg[i + 1];
+  if (nxt && cur.end - cx < FADE) drawBgImage(nxt.key, 0, clamp((FADE - (cur.end - cx)) / (2 * FADE), 0, 1));
+  const prv = seg[i - 1];
+  if (prv && cx - cur.start < FADE) drawBgImage(prv.key, 1, clamp((FADE - (cx - cur.start)) / (2 * FADE), 0, 1));
+  return true;
+}
+function drawForeground() {
+  const a = ASSETS.fg_plants; if (!a || !a.ok) return;
+  const h = 58, w = h * a.img.width / a.img.height, f = 1.3;
+  let off = -((camX * f) % w); if (off > 0) off -= w;
+  const sway = Math.sin(T * 0.6) * 1.5;
+  ctx.globalAlpha = 0.95;
+  for (let x = off; x < W; x += w) ctx.drawImage(a.img, x + sway, H - h + 6, w, h);
+  ctx.globalAlpha = 1;
+}
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, GROUND);
+  g.addColorStop(0, '#0f2a33'); g.addColorStop(0.55, '#2d4b5e'); g.addColorStop(0.85, '#8a6f9e'); g.addColorStop(1, '#d79bb3');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, GROUND);
+  const mx = 380 - camX * 0.02 % 600, rg = ctx.createRadialGradient(mx, 46, 2, mx, 46, 40);
+  rg.addColorStop(0, 'rgba(255,230,240,0.35)'); rg.addColorStop(1, 'rgba(255,230,240,0)');
+  ctx.fillStyle = rg; ctx.fillRect(mx - 40, 6, 80, 80);
+  ctx.fillStyle = '#f6e3ef'; ctx.beginPath(); ctx.arc(mx, 46, 9, 0, 7); ctx.fill();
+}
+function drawFar() {
+  if (drawTiled('bg_far')) return;
+  ctx.fillStyle = '#2a4852';
+  for (let x = 0; x < W; x += 3) { const wx = x + camX * 0.15; const h = Math.round(150 + Math.sin(wx * 0.012) * 14 + Math.sin(wx * 0.037) * 6); ctx.fillRect(x, h, 3, GROUND - h + 1); }
+}
+function drawMid() {
+  if (drawTiled('bg_mid')) return;
+  ctx.fillStyle = '#1a3638';
+  const tw = 34, off = camX * 0.45, k0 = Math.floor(off / tw) - 2;
+  for (let k = k0; k < k0 + W / tw + 5; k++) {
+    const r = rnd1(k); if (r < 0.25) continue;
+    const x = Math.round(k * tw - off + r * 14), h = 50 + r * 55;
+    ctx.fillRect(x - 2, Math.round(GROUND - h * 0.35), 4, Math.round(h * 0.35));
+    for (let j = 0; j < 4; j++) { const w = Math.round((24 - j * 5) * (0.8 + r * 0.4)); ctx.fillRect(x - (w >> 1), Math.round(GROUND - h * 0.3 - (j + 1) * h * 0.17), w, Math.round(h * 0.19)); }
+  }
+}
+function drawGround() {
+  if (drawTiled('bg_near')) return;
+  ctx.fillStyle = '#16291f'; ctx.fillRect(0, GROUND, W, H - GROUND);
+  ctx.fillStyle = '#2f5a43'; ctx.fillRect(0, GROUND, W, 3);
+  ctx.fillStyle = '#22402f'; ctx.fillRect(0, GROUND + 8, W, 7);
+  ctx.fillStyle = '#3f7556';
+  const k0 = Math.floor(camX / 9);
+  for (let k = k0; k < k0 + W / 9 + 2; k++) { const r = rnd1(k * 3.1); if (r < 0.4) continue; ctx.fillRect(Math.round(k * 9 - camX + r * 6), GROUND - 2 - (r > .8 ? 2 : 0), 1, 2 + (r > .8 ? 2 : 0)); }
+}
+function drawZoneTints() {
+  zones.forEach(z => { if (!z.set) return; const x = z.start - camX; if (x > W || x + z.len < 0) return; ctx.fillStyle = z.def.tint; ctx.fillRect(Math.round(x), 0, Math.round(z.len), H); });
+}
+function drawCommute() {
+  const z = zones.find(z => z.set && z.def.fixed); if (!z) return;
+  ctx.fillStyle = '#6f6a86';
+  for (let x = z.start; x < zEnd(z); x += 12) { const sx = Math.round(x - camX); if (sx > -10 && sx < W) ctx.fillRect(sx, GROUND + 10, 7, 2); }
+  for (let x = z.start + 110; x < zEnd(z) - 40; x += 150) {
+    const sx = Math.round(x - camX); if (sx < -30 || sx > W + 30) continue;
+    const g = ctx.createRadialGradient(sx, GROUND - 42, 1, sx, GROUND - 42, 22);
+    g.addColorStop(0, 'rgba(255,225,170,0.45)'); g.addColorStop(1, 'rgba(255,225,170,0)');
+    ctx.fillStyle = g; ctx.fillRect(sx - 22, GROUND - 64, 44, 44);
+    ctx.fillStyle = '#2a2f3f'; ctx.fillRect(sx - 1, GROUND - 42, 2, 42); ctx.fillRect(sx - 3, GROUND - 44, 6, 3);
+    ctx.fillStyle = '#ffe6b0'; ctx.fillRect(sx - 2, GROUND - 41, 4, 2);
+  }
+}
+function drawSigns() {
+  zones.forEach(z => {
+    if (z.start == null) return; const x = Math.round(signX(z) - camX); if (x < -40 || x > W + 40) return;
+    if (drawSprite('sign', x, GROUND)) return;
+    ctx.fillStyle = '#5b3f2c'; ctx.fillRect(x - 2, GROUND - 28, 4, 28);
+    ctx.fillStyle = '#7a5638'; ctx.fillRect(x - 18, GROUND - 42, 36, 17);
+    ctx.fillStyle = '#a07650'; ctx.fillRect(x - 18, GROUND - 42, 36, 2);
+    ctx.fillStyle = '#4a3222'; ctx.fillRect(x - 18, GROUND - 26, 36, 1);
+  });
+}
+function drawFruit(type, x, y, s) {
+  const a = ASSETS['fruit_' + type];
+  if (a && a.ok) { const h = s * 2.3, w = h * a.img.width / a.img.height; ctx.drawImage(a.img, x - w / 2, y - h / 2, w, h); return; }
+  if (type === 'choose') {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, s * 2.4); g.addColorStop(0, 'rgba(255,200,185,0.45)'); g.addColorStop(1, 'rgba(255,200,185,0)');
+    ctx.fillStyle = g; ctx.fillRect(x - s * 2.4, y - s * 2.4, s * 4.8, s * 4.8);
+    ctx.fillStyle = '#ff9f8f'; ctx.beginPath(); ctx.arc(x, y, s, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffd6c8'; ctx.fillRect(x - s * .5, y - s * .55, Math.max(1, s * .35), Math.max(1, s * .35));
+    ctx.fillStyle = '#6fae6a'; ctx.fillRect(x, y - s - 1, Math.max(1, s * .5), Math.max(1, s * .35));
+  } else if (type === 'must') {
+    ctx.fillStyle = '#c08a4a'; ctx.beginPath(); ctx.ellipse(x, y + s * .15, s * .75, s * .9, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#6b4a2b'; ctx.beginPath(); ctx.ellipse(x, y - s * .45, s * .9, s * .45, 0, 0, 7); ctx.fill();
+    ctx.fillRect(x - .5, y - s - 1, 1, s * .5);
+  } else {
+    ctx.fillStyle = '#9a7bd1'; const r = s * .4;
+    [[0, -.55], [-.45, -.55], [.45, -.55], [-.22, -.1], [.22, -.1], [0, .35]].forEach(([dx, dy]) => { ctx.beginPath(); ctx.arc(x + dx * s * 1.1, y + dy * s * 1.1, r, 0, 7); ctx.fill(); });
+    ctx.fillStyle = '#c7b2f0'; ctx.fillRect(x - s * .5, y - s * .75, Math.max(1, r * .6), Math.max(1, r * .6));
+  }
+}
+function drawTree(t, near) {
+  const x = Math.round(t.x - camX); if (x < -50 || x > W + 50) return;
+  const picked = t.zone.fruit === t.type;
+  if (picked || near) {
+    const g = ctx.createRadialGradient(x, GROUND - 50, 2, x, GROUND - 50, 62);
+    g.addColorStop(0, picked ? 'rgba(255,230,240,0.32)' : 'rgba(255,230,240,0.16)'); g.addColorStop(1, 'rgba(255,230,240,0)');
+    ctx.fillStyle = g; ctx.fillRect(x - 62, GROUND - 112, 124, 124);
+  }
+  if (drawSprite('tree_' + t.type, x, GROUND)) return;
+  if (t.type === 'choose') {          // peach tree
+    ctx.fillStyle = '#5a3d2e'; ctx.fillRect(x - 2, GROUND - 24, 4, 24);
+    ctx.fillStyle = '#2f6b55'; [[0, -38, 15], [-11, -30, 11], [11, -30, 11]].forEach(([dx, dy, r]) => { ctx.beginPath(); ctx.arc(x + dx, GROUND + dy, r, 0, 7); ctx.fill(); });
+    [[-8, -32], [7, -40], [10, -27], [-2, -26]].forEach(([dx, dy]) => drawFruit('choose', x + dx, GROUND + dy, 2.6));
+  } else if (t.type === 'must') {     // oak with acorns
+    ctx.fillStyle = '#4b3424'; ctx.fillRect(x - 3, GROUND - 26, 6, 26);
+    ctx.fillStyle = '#3e5e3a'; [[0, -42, 16], [-13, -34, 12], [13, -34, 12], [0, -30, 12]].forEach(([dx, dy, r]) => { ctx.beginPath(); ctx.arc(x + dx, GROUND + dy, r, 0, 7); ctx.fill(); });
+    [[-9, -28], [8, -36], [3, -26], [-4, -40]].forEach(([dx, dy]) => drawFruit('must', x + dx, GROUND + dy, 2.6));
+  } else {                            // grape vine on a trellis
+    ctx.fillStyle = '#6b4a3a'; ctx.fillRect(x - 15, GROUND - 40, 2, 40); ctx.fillRect(x + 13, GROUND - 40, 2, 40); ctx.fillRect(x - 17, GROUND - 42, 34, 2);
+    ctx.fillStyle = '#4f7a4f'; for (let i = -16; i <= 16; i += 5) { ctx.beginPath(); ctx.arc(x + i, GROUND - 43 + (i % 2), 4, 0, 7); ctx.fill(); }
+    ctx.fillRect(x - 14, GROUND - 30, 1, 12); ctx.fillRect(x + 6, GROUND - 34, 1, 10);
+    [[-8, -34], [3, -33], [11, -35]].forEach(([dx, dy]) => drawFruit('used', x + dx, GROUND + dy, 3.2));
+  }
+}
+function drawTrees() {
+  const near = state === 'walk' ? nearestTree(28) : null;
+  zones.forEach(z => { if (z.set) treesOf(z).forEach(t => drawTree(t, near && near.zone === z && near.type === t.type)); });
+}
+function drawBasketProp() {
+  if (!zones[5] || !zones[5].set) return;
+  const x = Math.round(basketX() - camX); if (x < -60 || x > W + 60) return;
+  if (drawSprite('basket', x, GROUND)) return;
+  ctx.fillStyle = '#8a5a34'; ctx.fillRect(x - 14, GROUND - 12, 28, 12);
+  ctx.fillStyle = '#6b4426'; for (let i = -12; i < 14; i += 4) ctx.fillRect(x + i, GROUND - 12, 1, 12);
+  ctx.fillStyle = '#a8744a'; ctx.fillRect(x - 15, GROUND - 13, 30, 2);
+  ctx.strokeStyle = '#8a5a34'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, GROUND - 13, 10, Math.PI, 0); ctx.stroke();
+}
+function drawPlayer() {
+  const bob = player.moving ? Math.abs(Math.sin(player.t * 10)) * 2 : Math.sin(T * 2) * 0.6;
+  const x = Math.round(player.x - camX), y = Math.round(GROUND - bob);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(x, GROUND + 1, 6, 1.5, 0, 0, 7); ctx.fill();
+  if (ASSETS.player_walk.ok) {
+    const g = ctx.createRadialGradient(x, GROUND - 34, 4, x, GROUND - 34, 40);
+    g.addColorStop(0, 'rgba(210,190,255,0.22)'); g.addColorStop(1, 'rgba(210,190,255,0)');
+    ctx.fillStyle = g; ctx.fillRect(x - 40, GROUND - 74, 80, 80);
+    const step = player.moving && Math.floor(player.t * 3.4) % 2 === 0;
+    drawSprite(step ? 'player_walk' : 'player_idle', x, GROUND + 1 - bob * 0.6, { flip: player.face < 0 });
+    return;
+  }
+  const leg = player.moving ? Math.round(Math.sin(player.t * 10)) : 0;
+  ctx.fillStyle = '#3b2f4f'; ctx.fillRect(x - 3, y - 6, 2, 6 + (leg > 0 ? -1 : 0)); ctx.fillRect(x + 1, y - 6, 2, 6 + (leg < 0 ? -1 : 0));
+  ctx.fillStyle = '#c9b8e8'; ctx.fillRect(x - 4, y - 16, 8, 11);
+  ctx.fillStyle = '#ff9fb5'; ctx.fillRect(x - 4, y - 16, 8, 2);
+  ctx.fillStyle = '#f2d4c9'; ctx.fillRect(x - 3, y - 22, 6, 6);
+  ctx.fillStyle = '#4a3557'; ctx.fillRect(x - 3, y - 23, 6, 2); ctx.fillRect(x - 3 - (player.face > 0 ? 1 : -6), y - 22, 1, 3);
+  ctx.fillStyle = '#2b2033'; ctx.fillRect(x + player.face, y - 20, 1, 1);
+}
+function drawFireflies(pink) {
+  fireflies.forEach(f => {
+    const sx = Math.round((((f.x - camX * 0.9 + T * 6 * f.s) % (W + 40)) + (W + 40)) % (W + 40) - 20);
+    const sy = Math.round(f.y + Math.sin(T * f.s + f.p) * 6), a = 0.5 + 0.5 * Math.sin(T * 2 * f.s + f.p);
+    ctx.fillStyle = pink ? `rgba(255,190,220,${a * .22})` : `rgba(255,240,170,${a * .18})`; ctx.beginPath(); ctx.arc(sx, sy, 2.6, 0, 7); ctx.fill();
+    ctx.fillStyle = pink ? `rgba(255,220,235,${a})` : `rgba(255,248,200,${a})`; ctx.beginPath(); ctx.arc(sx, sy, 0.8, 0, 7); ctx.fill();
+  });
+}
+function drawMist() {
+  for (let j = 0; j < 3; j++) {
+    const x = (((j * 210 - camX * 0.6 + T * 4 * (j + 1)) % (W + 320)) + (W + 320)) % (W + 320) - 160;
+    ctx.fillStyle = 'rgba(220,200,240,0.06)'; ctx.beginPath(); ctx.ellipse(x, GROUND - 6 - j * 7, 160, 9, 0, 0, 7); ctx.fill();
+  }
+}
+function drawParticles() { particles.forEach(p => { ctx.fillStyle = p.c; ctx.globalAlpha = Math.max(0, p.life); ctx.fillRect(Math.round(p.x - camX), Math.round(p.y), 1, 1); }); ctx.globalAlpha = 1; }
+
+// ---------------- DRAW: TEXT (full resolution) ----------------
+function text(str, x, y, px, color = '#f3e9f5', align = 'center', alpha = 1) {
+  ctx.globalAlpha = alpha; ctx.font = FONT(px); ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(8,18,22,0.85)'; ctx.fillText(str, x + 2, y + 2);
+  ctx.fillStyle = color; ctx.fillText(str, x, y); ctx.globalAlpha = 1;
+}
+const SX = wx => (wx - camX) * U;
+function drawLabels() {
+  zones.forEach((z, i) => {
+    if (z.start == null) return; const x = SX(signX(z)); if (x < -200 || x > W * U + 200) return;
+    text(z.def.name, x, (GROUND - 50) * U, 16, '#f3e9f5');
+    if (z.set) text(fmt(z.hours) + ' h / day', x, (GROUND - 31) * U, 13, '#fff1dc');
+  });
+  if (state !== 'walk') return;
+  const z = zoneAt(player.x), near = nearestTree(28);
+  if (!z) return;
+  treesOf(z).forEach(t => {
+    const isNear = near && near.type === t.type, picked = z.fruit === t.type;
+    const y = (GROUND - 108) * U;
+    text(FRUITS[t.type].label, SX(t.x), y, isNear ? 17 : 14, picked ? '#ffd6e4' : '#f3e9f5', 'center', isNear || picked ? 1 : 0.55);
+    if (isNear && !picked) text(tm.ready ? 'E / tap / gesture' : 'E / tap to pick', SX(t.x), y + 20, 12, '#c9b8e8');
+    if (tm.holdType === t.type && tm.hold > 0) {
+      const cx = SX(t.x), cy = (GROUND - 50) * U, a = clamp(tm.hold / HOLD_SEC, 0, 1);
+      ctx.strokeStyle = 'rgba(255,214,228,0.95)'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(cx, cy, 72, -Math.PI / 2, -Math.PI / 2 + a * Math.PI * 2); ctx.stroke();
+    }
+    if (picked) text('in your basket', SX(t.x), y + 20, 12, '#ffb3c7', 'center', 0.9);
+  });
+}
+function drawHUD() {
+  if (state === 'walk' || state === 'sign') {
+    const z = state === 'sign' ? zones[signIdx] : zoneAt(player.x);
+    if (z) text(`${zones.indexOf(z) + 1} / 6  ·  ${z.def.name}${z.def.fixed ? '  ·  fixed pace' : ''}`, 22, 28, 16, '#f3e9f5', 'left', 0.9);
+    for (let i = 0; i < 6; i++) {
+      const cx = W * U - 30 - (5 - i) * 30, cy = 28;
+      ctx.strokeStyle = 'rgba(201,184,232,0.55)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy, 11, 0, 7); ctx.stroke();
+      if (zones[i].fruit) { ctx.save(); ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0); drawFruit(zones[i].fruit, cx / U, cy / U, 3.4); ctx.restore(); }
+    }
+  }
+  if (state === 'walk' && tm.ready) {
+    const z = zoneAt(player.x);
+    if (z && groveOf(z)) text('one hand up: I choose   ·   both hands up: I must   ·   shrug, hands out: I\'m used to', W * U / 2, H * U - 58, 15, '#ffd6e4', 'center', 0.9);
+  }
+  if (hint.text && T < hint.until && state === 'walk') {
+    const a = Math.min(1, (hint.until - T) / 0.8);
+    text(hint.text, W * U / 2, H * U - 26, 16, '#f3e9f5', 'center', a);
+  }
+}
+function drawTitle() {
+  ctx.fillStyle = 'rgba(8,20,24,0.45)'; ctx.fillRect(0, 0, W * U, H * U);
+  const cx = W * U / 2;
+  text('A Life on Autopilot', cx, 170, 52, '#fbeff6');
+  text('When did living become something we squeeze into our schedule?', cx, 230, 19, '#e3d3f3');
+  text('press any key or tap to begin', cx, 330, 17, '#ffd6e4', 'center', 0.55 + 0.45 * Math.sin(titleT * 2.2));
+  text('There is no winning in this game, because a week is not a race.', cx, H * U - 40, 14, '#c9b8e8', 'center', 0.8);
+}
+
+// ---------------- DRAW: STILL LIFE + SEED ----------------
+function drawStill(dim) {
+  ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+  ctx.fillStyle = `rgba(8,18,22,${dim ? 0.72 : 0.6})`; ctx.fillRect(0, 0, W, H);
+  const s = still, cx = s.cx, rimY = s.rimY, bw = s.R + 12;
+  const g = ctx.createRadialGradient(cx, rimY - 20, 4, cx, rimY - 20, s.R + 70);
+  g.addColorStop(0, 'rgba(255,215,235,0.18)'); g.addColorStop(1, 'rgba(255,215,235,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  s.pts.forEach((p, i) => {
+    const pr = clamp((stillT - i * s.step) / 0.35, 0, 1); if (pr <= 0) return;
+    const e = 1 - (1 - pr) ** 3; ctx.globalAlpha = pr;
+    drawFruit(p.type, p.x, p.y - (1 - e) * 40, s.d * 0.46);
+  });
+  ctx.globalAlpha = 1;
+  const a = ASSETS.basket;
+  if (a.ok) { const w = bw * 2.0, h = a.img.height * (w / a.img.width); ctx.drawImage(a.img, cx - w / 2, rimY - h * a.rim + 4, w, h); }
+  else {
+    ctx.fillStyle = '#8a5a34';
+    ctx.beginPath(); ctx.moveTo(cx - bw, rimY); ctx.lineTo(cx + bw, rimY); ctx.lineTo(cx + bw * 0.78, rimY + 34); ctx.lineTo(cx - bw * 0.78, rimY + 34); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#6b4426';
+    for (let y = rimY + 6; y < rimY + 34; y += 6) { const k = (y - rimY) / 34, w = bw * (1 - k * 0.22); ctx.fillRect(Math.round(cx - w), y, Math.round(w * 2), 1); }
+    ctx.fillStyle = '#a8744a'; ctx.fillRect(Math.round(cx - bw - 2), rimY - 2, Math.round(bw * 2 + 4), 4);
+  }
+  ctx.setTransform(UIK, 0, 0, UIK, 0, 0);
+  if (!dim) {
+    const tt = s.totals; const leg = [['choose', tt.choose], ['must', tt.must], ['used', tt.used]];
+    leg.forEach(([k, v], i) => text(`${FRUITS[k].label}  ${fmt(v)} h`, W * U / 2 + (i - 1) * 190, 60, 16, FRUITS[k].color === '#c08a4a' ? '#e0b57c' : FRUITS[k].color, 'center', clamp(stillT - 0.5, 0, 1)));
+  }
+  if (!basketReady && stillT > s.dur && state === 'basket') { basketReady = true; show('basketPanel'); }
+}
+function drawSeedForm(seed, x, y, r, t) {
+  const col = `hsl(${seed.hue},72%,80%)`, col2 = `hsl(${(seed.hue + 40) % 360},62%,64%)`;
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r * 2.4); g.addColorStop(0, `hsla(${seed.hue},80%,85%,0.35)`); g.addColorStop(1, `hsla(${seed.hue},80%,85%,0)`);
+  ctx.fillStyle = g; ctx.fillRect(x - r * 2.4, y - r * 2.4, r * 4.8, r * 4.8);
+  ctx.save(); ctx.translate(x, y); ctx.rotate(seed.rot * Math.PI / 180 + Math.sin(t * 0.5) * 0.05);
+  const n = seed.petals;
+  ctx.fillStyle = col;
+  if (seed.shape === 'bloom') {
+    for (let i = 0; i < n; i++) { const a = i * Math.PI * 2 / n; ctx.save(); ctx.rotate(a); ctx.beginPath(); ctx.ellipse(r * 0.55, 0, r * 0.55, r * 0.26, 0, 0, 7); ctx.fill(); ctx.restore(); }
+  } else if (seed.shape === 'star') {
+    ctx.beginPath(); for (let i = 0; i < n * 2; i++) { const a = i * Math.PI / n, rr = i % 2 ? r * 0.4 : r; ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); } ctx.closePath(); ctx.fill();
+  } else if (seed.shape === 'spiral') {
+    const m = n * 4; for (let i = 1; i <= m; i++) { const a = i * 0.62, rr = r * i / m; ctx.beginPath(); ctx.arc(Math.cos(a) * rr, Math.sin(a) * rr, r * (0.06 + 0.1 * i / m), 0, 7); ctx.fill(); }
+  } else {
+    ctx.fillRect(-r * 0.04, -r, r * 0.08, r * 2);
+    for (let i = 0; i < n; i++) { const yy = -r + (i + 0.5) * (2 * r / n), w = r * 0.6 * (1 - Math.abs(yy) / r * 0.5);
+      [-1, 1].forEach(sd => { ctx.beginPath(); ctx.ellipse(sd * w * 0.55, yy, w * 0.55, r * 0.12, sd * 0.5, 0, 7); ctx.fill(); }); }
+  }
+  ctx.fillStyle = col2; ctx.beginPath(); ctx.arc(0, 0, r * 0.22, 0, 7); ctx.fill();
+  ctx.strokeStyle = col; ctx.lineWidth = Math.max(0.5, r * 0.04);
+  for (let k = 0; k < seed.rings; k++) { ctx.globalAlpha = 0.3; ctx.beginPath(); ctx.arc(0, 0, r * (1.2 + k * 0.25), 0, 7); ctx.stroke(); }
+  ctx.globalAlpha = 1; ctx.restore();
+}
+function drawDone() {
+  ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+  ctx.fillStyle = 'rgba(8,18,22,0.6)'; ctx.fillRect(0, 0, W, H);
+  const grow = 1 - (1 - clamp(doneT / 2.5, 0, 1)) ** 3;
+  ctx.fillStyle = '#3f7a5a'; ctx.fillRect(W / 2 - 1, Math.round(150 - 50 * grow), 2, Math.round(50 * grow) + 20);
+  drawSeedForm(doneSeed, W / 2, 150 - 50 * grow, 6 + 26 * grow * doneSeed.size, T);
+  ctx.setTransform(UIK, 0, 0, UIK, 0, 0);
+}
+
+// ---------------- RENDER (game) ----------------
+function renderGame() {
+  ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  if (!drawBackgrounds()) { drawSky(); drawFar(); drawMid(); drawZoneTints(); drawGround(); drawCommute(); }
+  drawSigns(); drawTrees(); drawBasketProp(); if (state !== 'title') drawPlayer();
+  const own = zoneAt(player.x); drawFireflies(own && own.def.key === 'own'); drawParticles(); drawMist();
+  if (state !== 'title') drawForeground();
+  ctx.setTransform(UIK, 0, 0, UIK, 0, 0);
+  if (state === 'title') { drawTitle(); return; }
+  drawLabels(); drawHUD();
+  if (state === 'basket') drawStill(false);
+  if (state === 'seed') drawStill(true);
+  if (state === 'done') drawDone();
+}
+
+// ---------------- GARDEN (shared big screen) ----------------
+let gVisits = [], gSeen = {}, gFirst = true, gPoll = -99, typed = '';
+function refreshGarden() {
+  gVisits = loadVisits();
+  gVisits.forEach(v => { if (!(v.id in gSeen)) gSeen[v.id] = gFirst ? -99 : T; });
+  gFirst = false;
+}
+addEventListener('storage', e => { if (GARDEN && e.key === KEY) refreshGarden(); });
+function drawPlant(v, x, baseY, k) {
+  const born = gSeen[v.id], grow = 1 - (1 - clamp((T - born) / 4, 0, 1)) ** 3; if (grow <= 0) return;
+  const total = (v.totals.choose + v.totals.must + v.totals.used) || 1;
+  const hgt = (38 + total / 168 * 70) * k * grow, ph = hashStr(v.id) % 100 / 16;
+  const sway = Math.sin(T * 0.7 + ph) * 3 * k;
+  const P = j => ({ x: x + sway * (j / 10) ** 2, y: baseY - hgt * j / 10 });
+  ctx.strokeStyle = '#3f7a5a'; ctx.lineWidth = Math.max(1, 1.6 * k);
+  ctx.beginPath(); for (let j = 0; j <= 10; j++) { const p = P(j); j ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y); } ctx.stroke();
+  v.zones.forEach((z, i) => {               // one leaf per part of the week, coloured by its fruit
+    if (!z.fruit) return;
+    const p = P(1.2 + i * 1.3), side = i % 2 ? 1 : -1, len = (3 + z.hours * 0.55) * k * grow;
+    ctx.fillStyle = FRUITS[z.fruit].color;
+    ctx.beginPath(); ctx.ellipse(p.x + side * len * 0.6, p.y, len * 0.6, Math.max(1, len * 0.22), side * -0.5, 0, 7); ctx.fill();
+  });
+  const top = P(10);
+  drawSeedForm(v.seed, top.x, top.y, (5 + 5 * v.seed.size) * k * grow, T + ph);
+}
+function renderGarden() {
+  ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0); ctx.imageSmoothingEnabled = false;
+  camX = T * 3; drawSky(); drawFar(); drawMid(); camX = 0; drawGround();
+  const rows = [[0.6, 194], [0.8, 210], [1, 236]];
+  const list = gVisits.map(v => ({ v, row: hashStr(v.id + 'r') % 3, x: 24 + hashStr(v.id) % (W - 48) }));
+  list.sort((a, b) => a.row - b.row);
+  list.forEach(({ v, row, x }) => { const [k, y] = rows[row]; drawPlant(v, x, y, k); });
+  drawFireflies(false); drawMist();
+  ctx.setTransform(UIK, 0, 0, UIK, 0, 0);
+  text('A Life on Autopilot  ·  the shared garden', 24, 28, 16, '#f3e9f5', 'left', 0.85);
+  if (!gVisits.length) { text('The garden is waiting for its first week.', W * U / 2, H * U / 2 - 40, 22, '#e3d3f3'); return; }
+  const tot = gVisits.reduce((a, v) => ({ c: a.c + v.totals.choose, m: a.m + v.totals.must, u: a.u + v.totals.used }), { c: 0, m: 0, u: 0 });
+  text(`${gVisits.length} ${gVisits.length === 1 ? 'week' : 'weeks'} planted  ·  together: chosen ${fmt(tot.c)} h  ·  must ${fmt(tot.m)} h  ·  used to ${fmt(tot.u)} h`,
+    W * U - 24, H * U - 22, 14, '#c9b8e8', 'right', 0.85);
+}
+function gardenKey(e) {
+  if (e.code === 'KeyD') {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(loadVisits(), null, 2)], { type: 'application/json' }));
+    a.download = 'autopilot_visits.json'; a.click(); return;
+  }
+  if (e.code === 'KeyF') { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {}); else document.exitFullscreen(); }
+  typed = (typed + (e.key || '')).slice(-5);
+  if (typed.toLowerCase() === 'clear') { try { localStorage.removeItem(KEY); } catch (err) {} gSeen = {}; refreshGarden(); typed = ''; }
+}
+
+// ---------------- INPUT ----------------
+const KEYMAP = { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', ShiftLeft: 'shift', ShiftRight: 'shift' };
+addEventListener('keydown', e => {
+  lastInput = performance.now();
+  if (GARDEN) { gardenKey(e); return; }
+  if (e.target && e.target.tagName === 'TEXTAREA') { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitSeed(); } return; }
+  initAudio();
+  if (e.code === 'KeyM') { toggleMute(); return; }
+  if (e.code === 'KeyC' && tm.ready) { $('camBox').classList.toggle('show'); return; }
+  if (state === 'title') { e.preventDefault(); startGame(); return; }
+  if (state === 'sign') {
+    e.preventDefault();
+    if (['ArrowLeft', 'ArrowDown', 'KeyA', 'KeyS', 'Minus'].includes(e.code)) stepSign(-1);
+    else if (['ArrowRight', 'ArrowUp', 'KeyD', 'KeyW', 'Equal'].includes(e.code)) stepSign(1);
+    else if (['Enter', 'KeyE', 'Space', 'NumpadEnter'].includes(e.code)) confirmSign();
+    return;
+  }
+  if (state === 'walk') {
+    const k = KEYMAP[e.code]; if (k) { keys[k] = true; e.preventDefault(); }
+    if (e.code === 'KeyE' || e.code === 'Space') { e.preventDefault(); tryPick(); }
+    return;
+  }
+  if (state === 'basket' && basketReady && ['Enter', 'Space', 'KeyE'].includes(e.code)) { e.preventDefault(); openSeed(); return; }
+  if (state === 'done' && e.code === 'Enter' && doneT > 1) { e.preventDefault(); newVisit(); }
+});
+addEventListener('keyup', e => { const k = KEYMAP[e.code]; if (k) keys[k] = false; });
+addEventListener('blur', () => { keys = {}; touchDir = 0; });
+canvas.addEventListener('pointerdown', e => {
+  lastInput = performance.now(); if (GARDEN) return; initAudio();
+  if (state === 'title') { startGame(); return; }
+  if (state !== 'walk') return;
+  const r = canvas.getBoundingClientRect(), lx = (e.clientX - r.left) / r.width * W, ly = (e.clientY - r.top) / r.height * H;
+  const z = zoneAt(player.x);
+  if (z) { const t = treesOf(z).find(t => Math.abs(t.x - (lx + camX)) < 20 && ly > GROUND - 60 && ly < GROUND + 6);
+    if (t && Math.abs(t.x - player.x) < 90) { pick(t); return; } }
+  touchDir = lx < W / 2 ? -1 : 1; try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+});
+['pointerup', 'pointercancel'].forEach(ev => canvas.addEventListener(ev, () => { touchDir = 0; }));
+document.addEventListener('pointerdown', () => { lastInput = performance.now(); });
+function onBtn(id, fn) { $(id).addEventListener('click', e => { e.currentTarget.blur(); lastInput = performance.now(); initAudio(); fn(); }); }
+onBtn('minus', () => stepSign(-1)); onBtn('plus', () => stepSign(1)); onBtn('signOk', confirmSign);
+onBtn('basketOk', openSeed); onBtn('seedOk', submitSeed); onBtn('nextBtn', newVisit);
+
+// ---------------- LOOP ----------------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; T += dt;
+  if (GARDEN) {
+    if (T - gPoll > 2) { gPoll = T; refreshGarden(); }
+    renderGarden();
+  } else {
+    if (state !== 'title' && now - lastInput > IDLE_MS) newVisit();
+    if (state === 'title') { titleT += dt; camX = titleT * 12; }
+    else {
+      if (state === 'walk') updateWalk(dt);
+      updateGesture(dt, now);
+      const target = Math.max(0, player.x - W * 0.38); camX += (target - camX) * Math.min(1, dt * 2.5);
+    }
+    if (state === 'basket' || state === 'seed') stillT += dt;
+    if (state === 'done') { doneT += dt; if (doneT > 45) newVisit(); }
+    updateParticles(dt);
+    renderGame();
+  }
+  requestAnimationFrame(frame);
+}
+if (GARDEN) document.title = 'A Life on Autopilot — Garden';
+newVisit();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
