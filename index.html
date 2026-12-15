@@ -213,10 +213,25 @@ function sfxTick() {
 function toggleMute() { if (!AC) return; muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.7, AC.currentTime, 0.1); }
 
 // ---------------- SEED (form only, never advice) ----------------
-// GEMINI HOOK: later, replace makeSeed() with a call to your own Netlify Function
-// that asks Gemini to return ONLY JSON like {shape, petals, hue, size, rings, rot}.
-// Keep the API key inside the function, never in this file.
+// GEMINI HOOK: getSeed() first asks the server route /api/seed (added in AI Studio Build),
+// which asks Gemini to turn the visitor's words into a seed FORM (never advice or text).
+// If there is no server (e.g. opened as a local file), it falls back to makeSeed() below.
 const SHAPES = ['bloom', 'star', 'spiral', 'fern'];
+function validSeed(o) {
+  return o && SHAPES.includes(o.shape) && [o.petals, o.hue, o.size, o.rings, o.rot].every(v => typeof v === 'number' && isFinite(v));
+}
+async function getSeed(text) {
+  try {
+    const ctrl = new AbortController(); const to = setTimeout(() => ctrl.abort(), 5000);
+    const r = await fetch('/api/seed', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                         body: JSON.stringify({ answer: text }), signal: ctrl.signal });
+    clearTimeout(to);
+    if (r.ok) { const o = await r.json();
+      if (validSeed(o)) return { shape: o.shape, petals: clamp(Math.round(o.petals), 3, 9), hue: ((o.hue % 360) + 360) % 360,
+                                 size: clamp(o.size, 0.7, 1.3), rings: clamp(Math.round(o.rings), 1, 3), rot: ((o.rot % 360) + 360) % 360, by: 'gemini' }; }
+  } catch (e) { /* no server or no answer: use the local seed */ }
+  return makeSeed(text);
+}
 function makeSeed(text) {
   const h = hashStr((text || '').trim().toLowerCase() || 'quiet');
   return {
@@ -371,32 +386,39 @@ function openBasket() {
   const t = computeTotals();
   const counts = { choose: Math.round(t.choose), must: Math.round(t.must), used: Math.round(t.used) };
   const N = counts.choose + counts.must + counts.used;
-  const d = N > 120 ? 7 : N > 70 ? 8 : N > 35 ? 10 : 12;
-  const cx = W / 2, rimY = 150;
-  let R = d * 2, pts = [];
-  for (;;) {
-    pts = [];
-    for (let r = 0; ; r++) {
-      const y = rimY - d * 0.5 - r * d * 0.866; if (rimY - y > R) break;
-      for (let x = cx - R + (r % 2) * d / 2; x <= cx + R; x += d)
-        if ((x - cx) ** 2 + (rimY - y) ** 2 <= R * R) pts.push({ x, y, r });
+  const d = N > 140 ? 8.5 : N > 90 ? 9.5 : N > 45 ? 11 : 13;
+  let k = 1; const cap = k => { let c = 0; for (let r = 0; k - 2 * r > 0; r++) c += k - 2 * r; return c; };
+  while (cap(k) < N) k++;                                // a low spilled heap: each row two fruits shorter
+  const groundY = 178, heapW = k * d, left = W / 2 - heapW / 2 + 34;
+  const pts = []; let r = 0;
+  while (pts.length < N && k - 2 * r > 0) {
+    for (let j = 0; j < k - 2 * r && pts.length < N; j++) {
+      const n = pts.length;
+      pts.push({ x: left + r * d + j * d + (rnd1(n) - 0.5) * d * 0.45,
+                 y: groundY - d * 0.45 - r * d * 0.58 + (rnd1(n + 99) - 0.5) * d * 0.3, r });
     }
-    if (pts.length >= N || R > 220) break; R += d / 2;
+    r++;
   }
-  pts.sort((a, b) => a.r - b.r || Math.abs(a.x - cx) - Math.abs(b.x - cx));
-  pts = pts.slice(0, N).map((p, i) => ({ ...p, appear: i }));
-  pts.sort((a, b) => Math.atan2(rimY - a.y + 0.01, cx - a.x) - Math.atan2(rimY - b.y + 0.01, cx - b.x));
+  // fruit types in bands from the basket outwards: choose, must, used
+  pts.sort((a, b) => a.x - b.x);
   let i = 0;
-  for (const type of ['choose', 'must', 'used']) for (let k = 0; k < counts[type]; k++) pts[i++].type = type;
-  pts.sort((a, b) => a.appear - b.appear);
+  for (const type of ['choose', 'must', 'used']) for (let q = 0; q < counts[type]; q++) pts[i++].type = type;
+  // they tumble out nearest-first
+  pts.forEach(p => { p.rot = (rnd1(p.x * 7.3) - 0.5) * 0.9; });
+  pts.sort((a, b) => (a.x - left) + a.r * 6 - ((b.x - left) + b.r * 6));
+  const bx = left - 30, by = groundY - 20;
   const step = N ? Math.min(0.03, 2.4 / N) : 0;
-  still = { pts, d, R, cx, rimY, step, dur: N * step + 0.9, totals: t };
+  still = { pts, d, cx: W / 2, groundY, left, heapW, bx, by, step, dur: N * step + 0.9, totals: t };
   $('basketLine').textContent = `This week you chose ${fmt(t.choose)} h, you must ${fmt(t.must)} h, and you are used to ${fmt(t.used)} h.`;
 }
 function openSeed() { hide('basketPanel'); state = 'seed'; show('seedPanel'); setTimeout(() => $('seedText').focus(), 50); }
-function submitSeed() {
+let seedBusy = false;
+async function submitSeed() {
+  if (seedBusy || state !== 'seed') return; seedBusy = true;
   const answer = $('seedText').value.trim();
-  const seed = makeSeed(answer);
+  $('seedOk').disabled = true;
+  const seed = await getSeed(answer);
+  $('seedOk').disabled = false; seedBusy = false;
   const t = computeTotals();
   const visit = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -647,7 +669,10 @@ function drawLabels() {
   zones.forEach((z, i) => {
     if (z.start == null) return; const x = SX(signX(z)); if (x < -200 || x > W * U + 200) return;
     text(z.def.name, x, (GROUND - 50) * U, 16, '#f3e9f5');
-    if (z.set) text(fmt(z.hours) + ' h / day', x, (GROUND - 31) * U, 13, '#fff1dc');
+    if (z.set) {
+      ctx.globalAlpha = 0.9; ctx.font = `700 13px "Nunito", ui-rounded, system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#3b2616'; ctx.fillText(fmt(z.hours) + ' h / day', x, (GROUND - 25) * U); ctx.globalAlpha = 1;
+    }
   });
   if (state !== 'walk') return;
   const z = zoneAt(player.x), near = nearestTree(28);
@@ -696,25 +721,27 @@ function drawTitle() {
 // ---------------- DRAW: STILL LIFE + SEED ----------------
 function drawStill(dim) {
   ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
-  ctx.fillStyle = `rgba(8,18,22,${dim ? 0.72 : 0.6})`; ctx.fillRect(0, 0, W, H);
-  const s = still, cx = s.cx, rimY = s.rimY, bw = s.R + 12;
-  const g = ctx.createRadialGradient(cx, rimY - 20, 4, cx, rimY - 20, s.R + 70);
-  g.addColorStop(0, 'rgba(255,215,235,0.18)'); g.addColorStop(1, 'rgba(255,215,235,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = `rgba(8,18,22,${dim ? 0.72 : 0.58})`; ctx.fillRect(0, 0, W, H);
+  const s = still;
+  const g = ctx.createRadialGradient(s.left + s.heapW / 2, s.groundY - 20, 4, s.left + s.heapW / 2, s.groundY - 20, s.heapW * 0.9 + 40);
+  g.addColorStop(0, 'rgba(255,215,235,0.16)'); g.addColorStop(1, 'rgba(255,215,235,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // soft ground under the heap
+  ctx.fillStyle = 'rgba(0,0,0,0.28)'; ctx.beginPath(); ctx.ellipse(s.left + s.heapW / 2 - 14, s.groundY + 2, s.heapW / 2 + 46, 6, 0, 0, 7); ctx.fill();
+  // the basket, tipped over with its mouth towards the heap
+  const a = ASSETS.basket;
+  if (a.ok) {
+    const h = 58, w = h * a.img.width / a.img.height;
+    ctx.save(); ctx.translate(s.bx, s.by + 4); ctx.rotate(1.1); ctx.drawImage(a.img, -w / 2, -h / 2, w, h); ctx.restore();
+  }
+  const mx = s.bx + 18, my = s.by - 2;   // where fruit leaves the basket
   s.pts.forEach((p, i) => {
-    const pr = clamp((stillT - i * s.step) / 0.35, 0, 1); if (pr <= 0) return;
-    const e = 1 - (1 - pr) ** 3; ctx.globalAlpha = pr;
-    drawFruit(p.type, p.x, p.y - (1 - e) * 40, s.d * 0.46);
+    const pr = clamp((stillT - i * s.step) / 0.45, 0, 1); if (pr <= 0) return;
+    const e = 1 - (1 - pr) ** 3;
+    const x = mx + (p.x - mx) * e, y = my + (p.y - my) * e - Math.sin(e * Math.PI) * 14;
+    ctx.globalAlpha = Math.min(1, pr * 2);
+    ctx.save(); ctx.translate(x, y); ctx.rotate(p.rot * e); drawFruit(p.type, 0, 0, s.d * 0.46); ctx.restore();
   });
   ctx.globalAlpha = 1;
-  const a = ASSETS.basket;
-  if (a.ok) { const w = bw * 2.0, h = a.img.height * (w / a.img.width); ctx.drawImage(a.img, cx - w / 2, rimY - h * a.rim + 4, w, h); }
-  else {
-    ctx.fillStyle = '#8a5a34';
-    ctx.beginPath(); ctx.moveTo(cx - bw, rimY); ctx.lineTo(cx + bw, rimY); ctx.lineTo(cx + bw * 0.78, rimY + 34); ctx.lineTo(cx - bw * 0.78, rimY + 34); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#6b4426';
-    for (let y = rimY + 6; y < rimY + 34; y += 6) { const k = (y - rimY) / 34, w = bw * (1 - k * 0.22); ctx.fillRect(Math.round(cx - w), y, Math.round(w * 2), 1); }
-    ctx.fillStyle = '#a8744a'; ctx.fillRect(Math.round(cx - bw - 2), rimY - 2, Math.round(bw * 2 + 4), 4);
-  }
   ctx.setTransform(UIK, 0, 0, UIK, 0, 0);
   if (!dim) {
     const tt = s.totals; const leg = [['choose', tt.choose], ['must', tt.must], ['used', tt.used]];
